@@ -9,6 +9,20 @@ import signal
 
 class Timeout(Exception): pass
 
+RING_AGAIN = 0.01    # seconds between the alarms of `timelimit`, once time is up
+PATIENCE = 1.0       # seconds that `timelimit` waits for a finalizer to end
+
+
+def _exception_would_be_dropped(frame):
+    "Is `frame` inside of a `__del__` method, or of the hook that reports what those raise?"
+    hook = sys.unraisablehook
+    hook = getattr(getattr(hook, 'func', hook), '__code__', None)     # `func`: it may be a partial
+    while frame is not None:
+        if frame.f_code.co_name == '__del__' or frame.f_code is hook:
+            return True
+        frame = frame.f_back
+    return False
+
 
 @contextmanager
 def timelimit(seconds, sig=signal.SIGALRM):
@@ -38,22 +52,49 @@ def timelimit(seconds, sig=signal.SIGALRM):
     ...     print('finished')
     finished
 
+    Once time is up, the alarm keeps ringing until the block ends, because a
+    `Timeout` can get lost: Python drops an exception that is raised in a finalizer
+    (`__del__`), and other code may catch it and carry on.  An alarm does nothing
+
+     - in a finalizer, unless that takes more than a second, and
+     - while the last `Timeout` is being handled, so that `finally` and `except`
+       blocks have the time they need.
+
     """
     if seconds is None:
         yield
         return
 
+    raised = None
+    waited = 0
+
     def signal_handler(signum, frame):
-        raise Timeout(f'Call took longer than {seconds} seconds.')
+        nonlocal raised, waited
+        if waited < PATIENCE and _exception_would_be_dropped(frame):
+            waited += RING_AGAIN
+            return
+        # Is the last `Timeout` still on its way out?  It is if it is the exception
+        # that is being handled, or led to it.  Otherwise it was lost.
+        e = sys.exc_info()[1]
+        seen = set()
+        while e is not None and id(e) not in seen:
+            if e is raised:
+                return
+            seen.add(id(e))
+            e = e.__context__
+        waited = 0
+        raised = Timeout(f'Call took longer than {seconds} seconds.')
+        raise raised
 
     old_handler = signal.signal(sig, signal_handler)
-    old_delay, old_interval = signal.setitimer(signal.ITIMER_REAL, seconds)
+    old_delay, old_interval = signal.setitimer(signal.ITIMER_REAL, seconds, RING_AGAIN)
     start = time()
     try:
         yield
     finally:
         signal.setitimer(signal.ITIMER_REAL, 0, 0)   # cancel our timer
         signal.signal(sig, old_handler)              # restore the prior handler
+        raised = None                                # it holds on to the frames of the block
         if old_delay > 0:
             # There was an enclosing timer (an outer timelimit, or pytest-timeout's
             # signal method).  Restore IT minus the time we just consumed -- restoring
